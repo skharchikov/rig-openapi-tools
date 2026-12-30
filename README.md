@@ -62,7 +62,7 @@ let toolset = OpenApiToolset::builder_from_file("spec.yaml")?
 
 Real apps need per-request state: user IDs, session tokens, tenant info. The toolset supports two kinds of context.
 
-**Hidden context** gets injected into tool calls at execution time. The LLM doesn't see these params in the schema at all:
+**Hidden context** gets injected into tool calls at execution time. The LLM doesn't see these params in the schema and can't override them:
 
 ```rust
 // Parse once at startup

@@ -18,6 +18,7 @@ serde_json = "1"
 serde_yaml = "0.9"
 openapiv3 = "2.2.0"
 anyhow = "1"
+percent-encoding = "2.3"
 
 [dev-dependencies]
 wiremock = "0.6"

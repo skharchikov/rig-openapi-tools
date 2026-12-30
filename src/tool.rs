@@ -2,9 +2,19 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use rig::completion::ToolDefinition;
 use rig::tool::{ToolDyn, ToolError};
 use serde_json::Value;
+
+/// Everything outside RFC 3986's unreserved set.
+const PATH_VALUE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+const MAX_ERROR_BODY_CHARS: usize = 2_000;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum HttpMethod {
@@ -27,7 +37,7 @@ impl HttpMethod {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParamLocation {
     Path,
     Query,
@@ -46,6 +56,7 @@ pub(crate) struct ParamInfo {
 #[derive(Clone)]
 pub(crate) struct OpenApiTool {
     pub client: reqwest::Client,
+    pub default_headers: reqwest::header::HeaderMap,
     pub base_url: String,
     pub method: HttpMethod,
     pub path_template: String,
@@ -101,29 +112,12 @@ impl OpenApiTool {
     ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let mut args_obj = args.as_object().unwrap_or(&serde_json::Map::new()).clone();
 
-        // Inject hidden context params (don't override LLM-provided values)
+        // Hidden context always wins over LLM-provided values.
         for (key, val) in &self.hidden_params {
-            args_obj
-                .entry(key.clone())
-                .or_insert_with(|| Value::String(val.clone()));
+            args_obj.insert(key.clone(), Value::String(val.clone()));
         }
 
-        // Build URL: substitute path params
-        let mut path = self.path_template.clone();
-        for p in &self.parameters {
-            if matches!(p.location, ParamLocation::Path) {
-                let val = args_obj
-                    .get(&p.name)
-                    .map(|v| match v {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    })
-                    .unwrap_or_default();
-                path = path.replace(&format!("{{{}}}", p.name), &val);
-            }
-        }
-
-        let url = format!("{}{}", self.base_url, path);
+        let url = format!("{}{}", self.base_url, self.build_path(&args_obj)?);
 
         let mut req = match self.method {
             HttpMethod::Get => self.client.get(&url),
@@ -159,7 +153,7 @@ impl OpenApiTool {
 
         // Header params
         for p in &self.parameters {
-            if matches!(p.location, ParamLocation::Header) {
+            if matches!(p.location, ParamLocation::Header) && !self.is_configured_header(&p.name) {
                 if let Some(val) = args_obj.get(&p.name) {
                     let header_val = match val {
                         Value::String(s) => s.clone(),
@@ -175,13 +169,59 @@ impl OpenApiTool {
             req = req.json(body);
         }
 
+        req = req.headers(self.default_headers.clone());
         if let Some((user, pass)) = &self.basic_auth {
             req = req.basic_auth(user, Some(pass));
         }
 
-        let resp = req.send().await?.error_for_status()?;
-        let json: Value = resp.json().await?;
-        Ok(json)
+        // Error text reaches the LLM, and the URL can carry credentials.
+        let resp = req.send().await.map_err(reqwest::Error::without_url)?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(reqwest::Error::without_url)?;
+
+        if !status.is_success() {
+            return Err(format!("HTTP {status}: {}", truncate(&body)).into());
+        }
+        if body.is_empty() {
+            return Ok(serde_json::json!({ "status": status.as_u16() }));
+        }
+        Ok(serde_json::from_str(&body).unwrap_or(Value::String(body)))
+    }
+
+    fn build_path(&self, args: &serde_json::Map<String, Value>) -> Result<String, String> {
+        let mut path = self.path_template.clone();
+        for p in &self.parameters {
+            if !matches!(p.location, ParamLocation::Path) {
+                continue;
+            }
+            let val = match args.get(&p.name) {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => other.to_string(),
+            };
+            if val.is_empty() {
+                return Err(format!("missing path parameter `{}`", p.name));
+            }
+            let encoded = utf8_percent_encode(&val, PATH_VALUE).to_string();
+            path = path.replace(&format!("{{{}}}", p.name), &encoded);
+        }
+        // URL parsing collapses dot segments, which would reach a different endpoint.
+        if path.split('/').any(|segment| matches!(segment, "." | "..")) {
+            return Err("path parameters must not form a `.` or `..` segment".into());
+        }
+        Ok(path)
+    }
+
+    fn is_configured_header(&self, name: &str) -> bool {
+        self.default_headers.contains_key(name)
+            || (self.basic_auth.is_some() && name.eq_ignore_ascii_case("authorization"))
+    }
+}
+
+fn truncate(body: &str) -> String {
+    match body.char_indices().nth(MAX_ERROR_BODY_CHARS) {
+        Some((end, _)) => format!("{}... (truncated)", &body[..end]),
+        None => body.to_string(),
     }
 }
 
