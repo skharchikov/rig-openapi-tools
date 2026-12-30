@@ -83,6 +83,8 @@ let agent = openai
     .build();
 ```
 
+Names match path, query and header parameters, plus top-level JSON body fields. Fields nested inside body objects or arrays are not matched, so the LLM can still see and set those.
+
 **Visible context** is for things the LLM should know about. Generate a preamble snippet:
 
 ```rust

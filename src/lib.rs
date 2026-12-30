@@ -20,6 +20,7 @@
 //! // agent_builder.tools(toolset.into_tools())
 //! ```
 
+mod body;
 mod extract;
 mod resolve;
 mod tool;
@@ -72,6 +73,9 @@ impl OpenApiToolsetBuilder {
 
     /// Add a hidden context parameter that will be auto-injected into tool calls.
     /// The LLM will not see this parameter in the tool schema and cannot override it.
+    ///
+    /// Matches path, query and header parameters and top-level JSON body fields by name.
+    /// Fields nested inside body objects or arrays are not matched.
     pub fn hidden_context(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.hidden_context.insert(key.into(), value.into());
         self
