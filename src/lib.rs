@@ -32,7 +32,7 @@ use rig::tool::ToolDyn;
 
 use crate::extract::{extract_body_schema, extract_param_info};
 use crate::resolve::Resolver;
-use crate::tool::{HttpMethod, OpenApiTool};
+use crate::tool::{HttpMethod, OpenApiTool, ParamInfo};
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -71,7 +71,7 @@ impl OpenApiToolsetBuilder {
     }
 
     /// Add a hidden context parameter that will be auto-injected into tool calls.
-    /// The LLM will not see this parameter in the tool schema.
+    /// The LLM will not see this parameter in the tool schema and cannot override it.
     pub fn hidden_context(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.hidden_context.insert(key.into(), value.into());
         self
@@ -113,18 +113,16 @@ impl OpenApiToolsetBuilder {
     }
 
     /// Build the toolset, parsing the spec and creating tools.
-    pub fn build(self) -> anyhow::Result<OpenApiToolset> {
-        let client = if let Some(c) = self.client {
-            c
-        } else {
-            reqwest::Client::builder()
-                .default_headers(self.default_headers)
-                .build()?
-        };
+    pub fn build(mut self) -> anyhow::Result<OpenApiToolset> {
+        // Basic auth takes precedence over a bearer token.
+        if self.basic_auth.is_some() {
+            self.default_headers.remove(reqwest::header::AUTHORIZATION);
+        }
         OpenApiToolset::build_inner(
             &self.spec_str,
             self.base_url.as_deref(),
-            client,
+            self.client.unwrap_or_default(),
+            self.default_headers,
             self.hidden_context,
             self.static_query_params,
             self.basic_auth,
@@ -145,6 +143,7 @@ impl OpenApiToolset {
             spec_str,
             None,
             reqwest::Client::default(),
+            reqwest::header::HeaderMap::new(),
             HashMap::new(),
             Vec::new(),
             None,
@@ -182,6 +181,7 @@ impl OpenApiToolset {
         spec_str: &str,
         base_url_override: Option<&str>,
         client: reqwest::Client,
+        default_headers: reqwest::header::HeaderMap,
         hidden_context: HashMap<String, String>,
         static_query_params: Vec<(String, String)>,
         basic_auth: Option<(String, String)>,
@@ -226,14 +226,22 @@ impl OpenApiToolset {
                     .or_else(|| op.description.clone())
                     .unwrap_or_else(|| format!("{} {}", method.as_str(), path_template));
 
-                let parameters = op
-                    .parameters
-                    .iter()
-                    .filter_map(|p| {
-                        let param = resolver.resolve_parameter(p)?;
-                        extract_param_info(param, &resolver)
-                    })
-                    .collect();
+                // Operation parameters come first so they override path-level ones.
+                let mut parameters: Vec<ParamInfo> = Vec::new();
+                for p in op.parameters.iter().chain(&path_item.parameters) {
+                    let Some(info) = resolver
+                        .resolve_parameter(p)
+                        .and_then(|param| extract_param_info(param, &resolver))
+                    else {
+                        continue;
+                    };
+                    if !parameters
+                        .iter()
+                        .any(|q| q.name == info.name && q.location == info.location)
+                    {
+                        parameters.push(info);
+                    }
+                }
 
                 let (request_body_schema, request_body_required) = op
                     .request_body
@@ -244,6 +252,7 @@ impl OpenApiToolset {
 
                 tools.push(OpenApiTool {
                     client: client.clone(),
+                    default_headers: default_headers.clone(),
                     base_url: base_url.clone(),
                     method,
                     path_template: path_template.clone(),
@@ -282,7 +291,7 @@ impl OpenApiToolset {
 
     /// Clone the tools with per-request context injected as hidden parameters.
     /// The LLM will not see these parameters in tool schemas, but they will be
-    /// auto-injected into every tool call at execution time.
+    /// auto-injected into every tool call, replacing any value the LLM supplies.
     ///
     /// This is the primary way to add per-request state (user ID, session info, etc.)
     /// while reusing the parsed toolset across requests.
