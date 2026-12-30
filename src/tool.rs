@@ -7,6 +7,8 @@ use rig::completion::ToolDefinition;
 use rig::tool::{ToolDyn, ToolError};
 use serde_json::Value;
 
+use crate::body;
+
 /// Everything outside RFC 3986's unreserved set.
 const PATH_VALUE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -93,7 +95,9 @@ impl OpenApiTool {
         }
 
         if let Some(body_schema) = &self.request_body_schema {
-            properties.insert("body".into(), body_schema.clone());
+            let mut body_schema = body_schema.clone();
+            body::hide_fields(&mut body_schema, &self.hidden_params);
+            properties.insert("body".into(), body_schema);
             if self.request_body_required {
                 required.push(Value::String("body".into()));
             }
@@ -165,8 +169,13 @@ impl OpenApiTool {
         }
 
         // Request body
-        if let Some(body) = args_obj.get("body") {
-            req = req.json(body);
+        let body = body::inject_fields(
+            args_obj.remove("body"),
+            self.request_body_schema.as_ref(),
+            &self.hidden_params,
+        )?;
+        if let Some(body) = body {
+            req = req.json(&body);
         }
 
         req = req.headers(self.default_headers.clone());
